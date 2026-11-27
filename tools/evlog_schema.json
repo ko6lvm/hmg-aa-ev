@@ -42,7 +42,7 @@
       "key": "capacity_source",
       "type": "string",
       "pattern": "^[a-z_]{1,16}$",
-      "desc": "where the capacity came from: nominal (new-car value) or bms (learned: BMS available energy \u00f7 SOC)"
+      "desc": "where the capacity came from: nominal (new-car value), soh (nominal x BMS SOH), or bms (learned: BMS available energy \u00f7 SOC)"
     },
     {
       "key": "date",
@@ -343,6 +343,11 @@
       "name": "nav_charger_chg_s",
       "type": "number",
       "desc": "Maps' planned charging time at that stop, s"
+    },
+    {
+      "name": "bms_soc_pct",
+      "type": "number",
+      "desc": "raw BMS state of charge (hscan remainBatteryPercentage txn 0x4a), %"
     },
     {
       "name": "pack_max_c",

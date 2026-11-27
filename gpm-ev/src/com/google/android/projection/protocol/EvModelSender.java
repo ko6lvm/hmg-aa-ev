@@ -65,7 +65,7 @@ public final class EvModelSender {
     // DATC signal, docs/DATA-SOURCES.md 2); 0xFE/0xFF = invalid.
     private static final int COLD_HYST_C = 3;
     private static volatile int sColdTempC = Integer.MIN_VALUE;  // temp A is based on
-    private static volatile float sRoadA = Float.NaN;            // last A sent
+    private static volatile float sRoadA = EvCar.FLOAT_NAN;      // last A sent
 
     private static final Object LOCK = new Object();
     private static Thread sThread;
@@ -115,7 +115,7 @@ public final class EvModelSender {
             t = sThread;
             sThread = null;
             sSource = null;
-            sRoadA = Float.NaN;
+            sRoadA = EvCar.FLOAT_NAN;
         }
         if (t != null) {
             try {
@@ -136,7 +136,7 @@ public final class EvModelSender {
 
     /** Road load A last sent to Maps (N), NaN outside an AA session. */
     static float roadA() {
-        return sRunning ? sRoadA : Float.NaN;
+        return sRunning ? sRoadA : EvCar.FLOAT_NAN;
     }
 
     /** Temperature A is based on (C), Integer.MIN_VALUE if none. */
@@ -177,7 +177,10 @@ public final class EvModelSender {
         learnCapacity(halfPct, availWh);
         int cap = capacityWh();
         int wh = currentEnergyWh(halfPct, availWh, cap);
+        int resWh = reserveWh(cap);
         byte[] msg = (byte[]) scaledTemplateLocked(cap).clone();
+        writeFixedVarint(msg, EvModelTemplate.RESERVE_OFFSET, resWh,
+                EvModelTemplate.RESERVE_WIDTH);
         writeFixedVarint(msg, EvModelTemplate.CAPACITY_OFFSET, cap,
                 EvModelTemplate.CAPACITY_WIDTH);
         writeFixedVarint(msg, EvModelTemplate.ENERGY_OFFSET, wh,
@@ -189,14 +192,19 @@ public final class EvModelSender {
         }
         float roadA = coldRoadLoadA(outOk ? Math.round(outC)
                 : Integer.MIN_VALUE);
+        float roadB = roadB();
+        float roadC = roadC();
         writeFloatLe(msg, EvModelTemplate.ROAD_A_OFFSET, roadA);
+        writeFloatLe(msg, EvModelTemplate.ROAD_B_OFFSET, roadB);
+        writeFloatLe(msg, EvModelTemplate.ROAD_C_OFFSET, roadC);
         int rc = sSource.sendRawMessage(msg);
         sRoadA = roadA;
         Log.i(TAG, "energy model sent: " + wh + " Wh of " + cap
-                + " Wh (" + capacitySource() + "), soc=" + halfPct
-                + "/200, enrg=" + sEnergyRaw + ", rc=" + rc
+                + " Wh (" + capacitySource() + ", res=" + resWh + " Wh), soc="
+                + halfPct + "/200, enrg=" + sEnergyRaw + ", rc=" + rc
                 + ", out=" + (outOk ? String.valueOf(outC) : "?")
-                + "C, A=" + Math.round(roadA) + "N, " + EvCar.navSummary());
+                + "C, A=" + Math.round(roadA) + "N, C=" + roadC + ", "
+                + EvCar.navSummary());
     }
 
     private static int sTickFailures;
@@ -211,7 +219,36 @@ public final class EvModelSender {
         }
     }
 
-    // ---- cold road load ------------------------------------------------------
+    // ---- road load & reserve tuning (persist.gpm.ev.*) -----------------------
+
+    static float baseRoadA() {
+        return EvCar.propFloat("persist.gpm.ev.road_a",
+                EvModelTemplate.ROAD_A_N, 50f, 600f);
+    }
+
+    static float roadB() {
+        return EvCar.propFloat("persist.gpm.ev.road_b",
+                EvModelTemplate.ROAD_B_N, -5f, 10f);
+    }
+
+    static float roadC() {
+        return EvCar.propFloat("persist.gpm.ev.road_c",
+                EvModelTemplate.ROAD_C_N, 0.1f, 2.0f);
+    }
+
+    static int reserveWh(int capacityWh) {
+        if (EvCar.prop("persist.gpm.ev.reserve_wh").length() > 0) {
+            return EvCar.propInt("persist.gpm.ev.reserve_wh",
+                    EvModelTemplate.RESERVE_WH, 0, 30000);
+        }
+        if (EvCar.prop("persist.gpm.ev.reserve_pct").length() > 0) {
+            float pct = EvCar.propFloat("persist.gpm.ev.reserve_pct", 3.1f,
+                    0f, 50f);
+            return Math.min(30000, Math.max(0,
+                    Math.round(capacityWh * (pct / 100f))));
+        }
+        return EvModelTemplate.RESERVE_WH;
+    }
 
     /**
      * Road load A for the outside temperature: base A plus the cold penalty
@@ -221,15 +258,16 @@ public final class EvModelSender {
      * moves by >= 50 N). Unknown temperature keeps the last one used, or the
      * warm base A if there is none yet.
      */
-    private static float coldRoadLoadA(int outC) {
+    static float coldRoadLoadA(int outC) {
         if (outC != Integer.MIN_VALUE && (sColdTempC == Integer.MIN_VALUE
                 || Math.abs(outC - sColdTempC) >= COLD_HYST_C)) {
             sColdTempC = outC;
         }
+        float base = baseRoadA();
         if (sColdTempC == Integer.MIN_VALUE) {
-            return EvModelTemplate.ROAD_A_N;
+            return base;
         }
-        return EvModelTemplate.ROAD_A_N + coldDeltaA(sColdTempC);
+        return base + coldDeltaA(sColdTempC);
     }
 
     /** Extra road load (N) at temp C; COLD_TEMPS_C runs warm to cold. */
@@ -252,7 +290,7 @@ public final class EvModelSender {
 
     /** DISPLAY_SOC in 0.5% steps (0..200), last good value on a failed read. */
     private static int displaySocHalfPct() {
-        int halfPct = EvCar.hev(HEV_FLAG_DISPLAY_SOC, SHARED_MAX_AGE_MS);
+        int halfPct = EvCar.socHalfPct(SHARED_MAX_AGE_MS);
         if (halfPct < 0 || halfPct > 200) {
             return sLastGoodHalfPct;
         }
@@ -270,20 +308,52 @@ public final class EvModelSender {
         return raw > 0 ? raw * ENRG_WH_PER_UNIT : -1;
     }
 
+    static boolean isLearnedMode() {
+        return "learned".equalsIgnoreCase(EvCar.prop("persist.gpm.ev.cap_mode"));
+    }
+
+    static int nominalWh() {
+        return EvCar.propInt("persist.gpm.ev.nominal_wh",
+                EvModelTemplate.CAPACITY_WH, CAP_MIN_WH, CAP_MAX_WH);
+    }
+
+    static float sohPct() {
+        if (EvCar.prop("persist.gpm.ev.soh_override").length() > 0) {
+            return EvCar.propFloat("persist.gpm.ev.soh_override", 100f, 50f, 100f);
+        }
+        int raw = EvCar.sohRaw();
+        return raw >= 50 && raw <= 100 ? (float) raw : EvCar.FLOAT_NAN;
+    }
+
     /**
-     * Current energy in Wh: the BMS available energy when known (finer than
-     * SOC), else SOC x capacity. Never below MIN_ENERGY_WH.
+     * Current energy in Wh:
+     *  - In default SOH/nominal mode, uses DISPLAY_SOC (halfPct / 200.0) x
+     *    capacityWh so Google Maps' displayed SOC% matches the dashboard
+     *    cluster 1:1 on the SOH-adjusted pack scale (unless
+     *    persist.gpm.ev.use_energymap=1 is set).
+     *  - In learned mode (persist.gpm.ev.cap_mode=learned), uses BMS
+     *    available energy (availWh) when known, else SOC x capacityWh.
+     * Never below MIN_ENERGY_WH or above capacityWh.
      */
     static int currentEnergyWh(int halfPct, int availWh, int capacityWh) {
         int wh;
-        if (availWh > 0) {
+        boolean useEnergyMap = isLearnedMode()
+                || "1".equals(EvCar.prop("persist.gpm.ev.use_energymap"));
+        if (useEnergyMap && availWh > 0) {
             wh = availWh;
         } else if (halfPct >= 0) {
-            wh = (int) ((long) halfPct * capacityWh / 200);
+            wh = (int) Math.round((double) halfPct * capacityWh / 200.0);
+        } else if (availWh > 0) {
+            wh = availWh;
         } else {
-            wh = EvModelTemplate.ENERGY_PLACEHOLDER_WH;
+            float bmsSoc = EvCar.bmsSocPct();
+            if (!Float.isNaN(bmsSoc)) {
+                wh = Math.round(capacityWh * (bmsSoc / 100f));
+            } else {
+                wh = EvModelTemplate.ENERGY_PLACEHOLDER_WH;
+            }
         }
-        return Math.max(wh, MIN_ENERGY_WH);
+        return Math.min(capacityWh, Math.max(wh, MIN_ENERGY_WH));
     }
 
     /** One capacity sample (available energy / SOC) into the estimate. */
@@ -312,12 +382,24 @@ public final class EvModelSender {
         }
     }
 
-    /** Usable capacity in Wh, rounded to 100 Wh; nominal until learned. Any thread. */
+    /**
+     * Usable capacity in Wh, rounded to 100 Wh:
+     *  - Default ("soh" mode): round(nominalWh * (sohPct / 100.0) / 100f) * 100
+     *  - "learned" mode: learned BMS available energy / SOC EMA.
+     * Any thread.
+     */
     static int capacityWh() {
+        if (!isLearnedMode()) {
+            int nom = nominalWh();
+            float soh = sohPct();
+            float cap = Float.isNaN(soh) ? (float) nom : nom * (soh / 100f);
+            return Math.max(CAP_MIN_WH,
+                    Math.min(CAP_MAX_WH, Math.round(cap / 100f) * 100));
+        }
         synchronized (CAP_LOCK) {
             loadCapacity();
             if (sCapacityEst < 0) {
-                return EvModelTemplate.CAPACITY_WH;
+                return Math.round(nominalWh() / 100f) * 100;
             }
             return Math.round(sCapacityEst / 100f) * 100;
         }
@@ -325,6 +407,9 @@ public final class EvModelSender {
 
     /** Any thread. */
     static String capacitySource() {
+        if (!isLearnedMode()) {
+            return Float.isNaN(sohPct()) ? "nominal" : "soh";
+        }
         synchronized (CAP_LOCK) {
             loadCapacity();
             return sCapacityEst < 0 ? "nominal" : "bms";
@@ -476,24 +561,38 @@ public final class EvModelSender {
         return v;
     }
 
+    private static boolean checkFloatLe(byte[] buf, int off, float want) {
+        byte[] w = new byte[4];
+        writeFloatLe(w, 0, want);
+        for (int i = 0; i < 4; i++) {
+            if (buf[off + i] != w[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
-     * The generated offsets match the template: placeholders, road A, and
-     * every scaled varint holding its reference value.
+     * The generated offsets match the template: reserve, placeholders, road
+     * load A/B/C, and every scaled varint holding its reference value.
      */
     static boolean checkPlaceholders(byte[] template) {
         try {
-            if (readFixedVarint(template, EvModelTemplate.ENERGY_OFFSET,
+            if (readFixedVarint(template, EvModelTemplate.RESERVE_OFFSET,
+                    EvModelTemplate.RESERVE_WIDTH) != EvModelTemplate.RESERVE_WH
+                    || readFixedVarint(template, EvModelTemplate.ENERGY_OFFSET,
                     EvModelTemplate.ENERGY_WIDTH) != EvModelTemplate.ENERGY_PLACEHOLDER_WH
                     || readFixedVarint(template, EvModelTemplate.CAPACITY_OFFSET,
                     EvModelTemplate.CAPACITY_WIDTH) != EvModelTemplate.CAPACITY_WH) {
                 return false;
             }
-            byte[] aWant = new byte[4];
-            writeFloatLe(aWant, 0, EvModelTemplate.ROAD_A_N);
-            for (int i = 0; i < 4; i++) {
-                if (template[EvModelTemplate.ROAD_A_OFFSET + i] != aWant[i]) {
-                    return false;
-                }
+            if (!checkFloatLe(template, EvModelTemplate.ROAD_A_OFFSET,
+                    EvModelTemplate.ROAD_A_N)
+                    || !checkFloatLe(template, EvModelTemplate.ROAD_B_OFFSET,
+                    EvModelTemplate.ROAD_B_N)
+                    || !checkFloatLe(template, EvModelTemplate.ROAD_C_OFFSET,
+                    EvModelTemplate.ROAD_C_N)) {
+                return false;
             }
             int width = EvModelTemplate.SCALE_WIDTH;
             int[] offs = EvModelTemplate.AXIS_OFFSETS;

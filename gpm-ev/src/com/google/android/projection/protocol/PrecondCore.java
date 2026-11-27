@@ -89,6 +89,45 @@ public final class PrecondCore {
     public static final long CANCEL_CONFIRM_MS = 60 * 1000L;
     public static final int CANCEL_RETRIES = 12;
 
+    static int minDcKw() {
+        return propInt("persist.gpm.ev.precond_min_kw", MIN_DC_KW, 1, 500);
+    }
+
+    static int windowSeconds() {
+        return propInt("persist.gpm.ev.precond_window_s", WINDOW_SECONDS, 60, 7200);
+    }
+
+    private static int propInt(String key, int def, int min, int max) {
+        String s = "";
+        try {
+            String v = (String) Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String.class, String.class)
+                    .invoke(null, key, "");
+            if (v != null && v.length() > 0) {
+                s = v.trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (s.length() == 0) {
+            try {
+                String v = System.getProperty(key, "");
+                if (v != null) {
+                    s = v.trim();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (s.length() == 0) {
+            return def;
+        }
+        try {
+            int v = Integer.parseInt(s);
+            return v < min ? min : (v > max ? max : v);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
     static final int TX_STATION = 62;
     static final int TX_ROUTE_KM = 65;
     static final int TX_REMAIN_MIN = 66;
@@ -352,8 +391,9 @@ public final class PrecondCore {
             waiting("at the charger");
             return;
         }
-        if (r.seconds > WINDOW_SECONDS) {
-            waiting("more than 60 min away");
+        int winS = windowSeconds();
+        if (r.seconds > winS) {
+            waiting("more than " + (winS / 60) + " min away");
             return;
         }
         if (startsThisRoute >= MAX_STARTS_PER_ROUTE) {
@@ -447,8 +487,9 @@ public final class PrecondCore {
     private void pickTarget(long now) {
         NavProto.Destination found = null;
         int kw = -1;
+        int minKw = minDcKw();
         for (NavProto.Destination d : dests) {
-            if (d.hasStation && d.maxPowerKw > MIN_DC_KW) {
+            if (d.hasStation && d.maxPowerKw > minKw) {
                 found = d;
                 kw = d.maxPowerKw;
                 break;

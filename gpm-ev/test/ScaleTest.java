@@ -309,6 +309,52 @@ public final class ScaleTest {
         checkScaled(tmpl, EvModelSender.scaleTemplate(tmpl, 90000), 90000);
         checkScaled(tmpl, EvModelSender.scaleTemplate(tmpl, 30000), 30000);
 
+        // EvCar.sohRaw(): never latch 0 or OEM 255 invalid sentinel; latch 50..100
+        EvCar.resetSohCacheForTest();
+        check(EvCar.recordSohReading(0) == -1, "SOH 0 rejected and not latched");
+        check(EvCar.recordSohReading(255) == -1, "SOH 255 invalid sentinel rejected and not latched");
+        check(EvCar.recordSohReading(49) == -1 && EvCar.recordSohReading(101) == -1,
+                "out-of-range SOH rejected");
+        check(EvCar.recordSohReading(98) == 98, "valid SOH 98 latched");
+        check(EvCar.recordSohReading(255) == 98, "latched SOH 98 survives subsequent 255");
+        EvCar.resetSohCacheForTest();
+
+        // Runtime tuning via persist.gpm.ev.* properties
+        check(EvModelSender.capacityWh() == 77400 && "nominal".equals(EvModelSender.capacitySource()),
+                "default capacity 77400 nominal");
+        check(EvModelSender.currentEnergyWh(92, 28924, 77400) == 35604,
+                "default SOH mode uses DISPLAY_SOC x capacityWh (46.0% of 77400 = 35604 Wh)");
+        System.setProperty("persist.gpm.ev.nominal_wh", "74000");
+        System.setProperty("persist.gpm.ev.soh_override", "95");
+        check(EvModelSender.capacityWh() == 70300 && "soh".equals(EvModelSender.capacitySource()),
+                "74000 x 95% SOH = 70300 Wh");
+        check(EvModelSender.currentEnergyWh(100, 28924, 70300) == 35150,
+                "50% of 70300 = 35150 Wh");
+        System.setProperty("persist.gpm.ev.cap_mode", "learned");
+        check(EvModelSender.currentEnergyWh(92, 28924, 62900) == 28924,
+                "learned mode uses availWh");
+        System.clearProperty("persist.gpm.ev.nominal_wh");
+        System.clearProperty("persist.gpm.ev.soh_override");
+        System.clearProperty("persist.gpm.ev.cap_mode");
+
+        check(EvModelSender.reserveWh(77400) == 2400, "default reserve 2400 Wh");
+        System.setProperty("persist.gpm.ev.reserve_wh", "5000");
+        check(EvModelSender.reserveWh(77400) == 5000, "reserve_wh override 5000 Wh");
+        System.clearProperty("persist.gpm.ev.reserve_wh");
+        System.setProperty("persist.gpm.ev.reserve_pct", "10");
+        check(EvModelSender.reserveWh(74000) == 7400, "reserve_pct 10% of 74000 = 7400 Wh");
+        System.clearProperty("persist.gpm.ev.reserve_pct");
+
+        System.setProperty("persist.gpm.ev.road_a", "210");
+        System.setProperty("persist.gpm.ev.road_b", "1.5");
+        System.setProperty("persist.gpm.ev.road_c", "0.52");
+        check(EvModelSender.baseRoadA() == 210f && EvModelSender.roadB() == 1.5f
+                && Math.abs(EvModelSender.roadC() - 0.52f) < 1e-5f,
+                "road_a/b/c overrides");
+        System.clearProperty("persist.gpm.ev.road_a");
+        System.clearProperty("persist.gpm.ev.road_b");
+        System.clearProperty("persist.gpm.ev.road_c");
+
         System.out.println("passed: " + passed + ", failed: " + failed);
         if (failed > 0) {
             System.exit(1);

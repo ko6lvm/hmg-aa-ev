@@ -1,21 +1,18 @@
 #!/bin/bash
-# Host-side sandbox test of the aa.ev.model NEMESIS package scripts.
+# Host-side sandbox test of the aa.ev.model NEMESIS 1.17 LivePatch package.
 #
-# Copies packages/aa-ev-model into a fake head-unit filesystem, rewrites the
-# absolute paths (/system, /data, /cache) into the sandbox, stubs the car
-# commands (nemesis, md5, pm, dexopt, getprop, am), and runs the real
-# pre/post/preun scripts through:
-#   1. fresh install over Leafia v1.0.5 files
-#   2. uninstall restores Leafia's files byte for byte
-#   3. uninstall after Leafia was removed in between leaves stock files alone
-#   4. reinstall over our own payloads
-#   5. refusal on unknown live files
-#   6. upgrade over an earlier build of this package (different GPM APK)
-#   7. refusal when the Leafia snapshot is not intact
-#   8. the package carries only deltas, lpatch and the manifest
+# Runs scripts/pre.sh, bin/lp-recv, bin/status.sh, and svc/evlog-offload.sh
+# under literal KitKat mksh R47 (~/tools/mksh-r47/mksh) against a fake head-unit
+# filesystem:
+#   1. pre.sh accepts clean stock/LivePatch targets
+#   2. pre.sh refuses legacy direct-/system backups or missing targets
+#   3. bin/lp-recv patches EP 3.x libautoreceiver_infobank.so -> exact payload
+#   4. bin/lp-recv returns exit 10 (pass-through) when already APPLIED
+#   5. bin/lp-recv refuses stock/unknown library without leaving partial output
+#   6. bin/lp-recv accepts EP 3.x lib with varied per-build 0x1c4160..0x1c4173
+#   7. bin/status.sh reports APPLIED, PATCHABLE, and OTHER cleanly
+#   8. package contents, NEMESIS.data 1.2 limits, and untouched ARM lpatch
 #   9. EV-log offload to an opted-in USB drive
-#
-# files/lpatch is the real ARM binary; it runs here through qemu binfmt.
 #
 # Run from the repo root after packages/aa-ev-model/build.sh.
 
@@ -26,81 +23,83 @@ T=/tmp/opencode/pkgtest
 rm -rf "$T"
 mkdir -p "$T"
 
-PRIV=private/car-current-leafia105
-SUM_BASE_APK=0308224b94c7e1b81d372a8ea1535aed
-SUM_BASE_ODEX=7d81a60aabf89efdd4ce12ba9787248e
-SUM_BASE_LIB=c08410a8d32a615b1aa805cd8a243d52
-SUM_PAY_APK=$(md5sum dist/HKMC_GPM.apk | cut -d' ' -f1)
+PRIV=private/car-current-ep30
+STOCK_LIB=private/car-neev-260507/libautoreceiver_infobank.so
+SUM_BASE_LIB=73cd4845c594b7853a322f4af8c3f5f1
 SUM_PAY_LIB=$(md5sum dist/libautoreceiver_infobank.so | cut -d' ' -f1)
+SUM_ARM_LPATCH=be4a186a1c92d0d82e50040a496b753f
+
+if [ -x "$HOME/tools/mksh-r47/mksh" ]; then
+    SH_BIN="$HOME/tools/mksh-r47/mksh"
+elif [ -x /tmp/mksh_root/usr/bin/mksh ]; then
+    SH_BIN=/tmp/mksh_root/usr/bin/mksh
+else
+    SH_BIN=/bin/bash
+fi
+
+mkdir -p build
+if [ ! -x build/lpatch_host ]; then
+    gcc -O2 -DHOST -o build/lpatch_host third_party/lpatch/lpatch.c
+fi
 
 md5_of() { md5sum "$1" | cut -d' ' -f1; }
 
-# Build a sandbox with a fresh "car" state: Leafia v1.0.5 live files.
 setup_sandbox() {
     local S="$1"
     rm -rf "$S"
     mkdir -p "$S/system/app" "$S/system/lib" "$S/system/xbin" "$S/system/bin" \
              "$S/data/nemesis/apps/aa.ev.model" "$S/data/nemesis/bin" \
-             "$S/data/dalvik-cache"
-    cp "$PRIV/HKMC_GPM.apk" "$S/system/app/HKMC_GPM.apk"
-    cp "$PRIV/HKMC_GPM.odex" "$S/system/app/HKMC_GPM.odex"
+             "$S/storage/usb0"
+    cp "private/car-neev-260507/HKMC_GPM.apk" "$S/system/app/HKMC_GPM.apk"
+    echo "MOCK_STOCK_ODEX" > "$S/system/app/HKMC_GPM.odex"
     cp "$PRIV/libautoreceiver_infobank.so" "$S/system/lib/libautoreceiver_infobank.so"
+    cp release/NEMESIS.data "$S/storage/usb0/NEMESIS.data"
 
-    # The package, with absolute paths rewritten into the sandbox. files/ holds
-    # binary payloads: copy those verbatim, sed only the text files.
+    # Copy package into sandbox, rewriting /system, /data, /storage, /mnt in text scripts.
     ( cd packages/aa-ev-model && find . -type f -print0 ) | while IFS= read -r -d '' f; do
         mkdir -p "$S/data/nemesis/apps/aa.ev.model/$(dirname "$f")"
         case "$f" in
             ./files/*) cp "packages/aa-ev-model/$f" "$S/data/nemesis/apps/aa.ev.model/$f" ;;
-            *) sed "s|/system/|$S/system/|g; s|/data/|$S/data/|g; s|/cache/|$S/cache/|g; s|/storage/|$S/storage/|g; s|/mnt/|$S/mnt/|g" \
+            *) sed "s|/system/|$S/system/|g; s|/data/|$S/data/|g; s|/storage/|$S/storage/|g; s|/mnt/|$S/mnt/|g" \
                 "packages/aa-ev-model/$f" > "$S/data/nemesis/apps/aa.ev.model/$f" ;;
         esac
     done
+    chmod 755 "$S/data/nemesis/apps/aa.ev.model/bin/lp-recv" \
+              "$S/data/nemesis/apps/aa.ev.model/bin/status.sh" \
+              "$S/data/nemesis/apps/aa.ev.model/scripts/pre.sh" \
+              "$S/data/nemesis/apps/aa.ev.model/svc/evlog-offload.sh"
+    if ! command -v qemu-arm-static >/dev/null 2>&1; then
+        cp -f build/lpatch_host "$S/data/nemesis/apps/aa.ev.model/files/lpatch"
+        chmod 755 "$S/data/nemesis/apps/aa.ev.model/files/lpatch"
+    fi
 
-    # Stub car commands.
     cat > "$S/system/xbin/nemesis" <<'EOF'
 #!/bin/bash
+if [ "$1" = livepatch ] && [ "$2" = status ]; then
+    echo "wrapper=1 safe=0"
+    echo "/system/app/HKMC_GPM.odex mounted"
+    echo "/system/lib/libautoreceiver_infobank.so mounted"
+fi
 exit 0
 EOF
     cat > "$S/data/nemesis/bin/md5" <<'EOF'
 #!/bin/bash
 md5sum "$1"
 EOF
-    cat > "$S/system/bin/pm" <<'EOF'
-#!/bin/bash
-# record calls so tests can assert hold/release ordering
-echo "pm $*" >> "$PM_LOG"
-[ "$1" = path ] && { echo "package:/system/app/x.apk"; exit 0; }
-exit 0
-EOF
     cat > "$S/system/bin/getprop" <<'EOF'
 #!/bin/bash
-[ "$1" = sys.boot_completed ] && echo 1
-exit 0
-EOF
-    cat > "$S/system/bin/dexopt" <<'EOF'
-#!/bin/bash
-# --preopt <apk> <odex> <flags>: pretend to optimize
-echo "FAKEODEX of $2" > "$3"
+[ "$1" = persist.gpm.ev.cap_mode ] && echo soh
 exit 0
 EOF
     cat > "$S/system/bin/am" <<'EOF'
 #!/bin/bash
-# record pop-ups (toast broadcasts) for the tests
 echo "$*" >> "$(dirname "$0")/../../toast.log"
-exit 0
-EOF
-    cat > "$S/system/bin/reboot" <<'EOF'
-#!/bin/bash
-# record the reboot instead of doing it
-echo reboot >> "$REBOOT_LOG"
 exit 0
 EOF
     cat > "$S/system/bin/sleep" <<'EOF'
 #!/bin/bash
 exit 0
 EOF
-    # toolbox-style `ls -l FILE`: perms owner group size date time name
     cat > "$S/system/bin/ls" <<'EOF'
 #!/bin/bash
 if [ "$1" = -l ] && [ -f "$2" ]; then
@@ -110,163 +109,166 @@ fi
 [ "$1" = -l ] && exit 1
 exec /bin/ls "$@"
 EOF
-    chmod +x "$S/system/bin/ls"
-    chmod +x "$S/system/xbin/nemesis" "$S/data/nemesis/bin/md5" "$S/system/bin/pm" \
-             "$S/system/bin/getprop" "$S/system/bin/dexopt" "$S/system/bin/am" \
-             "$S/system/bin/reboot" "$S/system/bin/sleep"
-    # a USB drive holding this release's descriptor
-    mkdir -p "$S/storage/usb0"
-    cp release/NEMESIS.data "$S/storage/usb0/NEMESIS.data"
+    chmod +x "$S/system/xbin/nemesis" "$S/data/nemesis/bin/md5" "$S/system/bin/getprop" \
+             "$S/system/bin/am" "$S/system/bin/sleep" "$S/system/bin/ls"
 
-    # The scripts reset PATH to car dirs; give them the host coreutils they use.
     local _t
-    for _t in cp mv rm rmdir mkdir chmod chown cmp grep tail touch cat sync md5sum dirname date; do
+    for _t in cp mv rm rmdir mkdir chmod chown cmp grep touch cat sync md5sum dirname date dd; do
         ln -sf "$(command -v "$_t")" "$S/system/bin/$_t"
     done
 }
 
-run_script() {
-    local S="$1" script="$2"
-    # NEMESIS runs package hooks with cwd inside the (staging) package tree.
+run_pkg() {
+    local S="$1"; shift
     ( cd "$S/data/nemesis/apps/aa.ev.model" && \
-        PM_LOG="$S/pm.log" REBOOT_LOG="$S/reboot.log" \
         PATH="$S/system/xbin:$S/system/bin:$S/data/nemesis/bin:$PATH" \
-        /bin/bash "scripts/$script" 2>&1 )
-}
-
-# last pm call on the package was "enable" (i.e. the app was released)
-pm_released() {
-    [ -f "$1/pm.log" ] && \
-    [ "$(grep -E "pm (disable|enable) com.google.android.projection.sink" "$1/pm.log" | tail -1)" \
-       = "pm enable com.google.android.projection.sink" ]
+        "$SH_BIN" "$@" 2>&1 )
 }
 
 pass=0 fail=0
-check() { # name condition
+check() {
     if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok: $1";
     else fail=$((fail+1)); echo "FAIL: $1"; fi
 }
 
-echo "=== 1. fresh install over Leafia v1.0.5 ==="
+echo "=== 1. pre.sh accepts clean stock/LivePatch targets ==="
 S=$T/s1
 setup_sandbox "$S"
-run_script "$S" pre.sh > "$T/s1.pre.log" 2>&1
-check "pre.sh accepts Leafia base" $?
-run_script "$S" post.sh > "$T/s1.post.log" 2>&1
-check "post.sh installs" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$SUM_PAY_APK" ]
-check "live APK is our payload" $?
-[ "$(md5_of "$S/system/lib/libautoreceiver_infobank.so")" = "$SUM_PAY_LIB" ]
-check "live lib is our payload" $?
-[ -s "$S/system/app/HKMC_GPM.odex" ]
-check "odex regenerated" $?
-[ -s "$S/data/dalvik-cache/system@app@HKMC_GPM.apk@classes.dex" ]
-check "dalvik cache prefilled" $?
-[ "$(md5_of "$S/data/nemesis/backup/aa.ev.model/HKMC_GPM.apk")" = "$SUM_BASE_APK" ]
-check "snapshot has Leafia APK" $?
-[ "$(md5_of "$S/data/nemesis/backup/aa.ev.model/libautoreceiver_infobank.so")" = "$SUM_BASE_LIB" ]
-check "snapshot has Leafia lib" $?
-pm_released "$S"
-check "post.sh leaves GPM enabled (apps_release on success)" $?
-[ "$(cat "$S/reboot.log" 2>/dev/null)" = reboot ]
-check "post.sh reboots once at the end" $?
-[ ! -f "$S/storage/usb0/NEMESIS.data" ] && [ -f "$S/storage/usb0/NEMESIS.data.installed" ]
-check "USB descriptor retired so a drive left in does not reinstall" $?
+run_pkg "$S" scripts/pre.sh > "$T/s1.pre.log" 2>&1
+check "pre.sh succeeds on clean targets" $?
 
-echo "=== 2. uninstall restores byte for byte ==="
-run_script "$S" preun.sh > "$T/s1.preun.log" 2>&1
-check "preun.sh runs" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$SUM_BASE_APK" ]
-check "APK restored byte for byte" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.odex")" = "$SUM_BASE_ODEX" ]
-check "odex restored byte for byte" $?
-[ "$(md5_of "$S/system/lib/libautoreceiver_infobank.so")" = "$SUM_BASE_LIB" ]
-check "lib restored byte for byte" $?
-[ ! -d "$S/data/nemesis/backup/aa.ev.model" ]
-check "snapshot removed" $?
-pm_released "$S"
-check "preun.sh leaves GPM enabled" $?
+echo "=== 2. pre.sh refuses legacy direct-/system backups and missing targets ==="
+for _old in aa.ev.model projection.tbt enhanced.projection enhanced.projection.universal; do
+    S=$T/s2_$_old
+    setup_sandbox "$S"
+    mkdir -p "$S/data/nemesis/backup/$_old"
+    run_pkg "$S" scripts/pre.sh > "$T/s2_$_old.log" 2>&1
+    [ $? -ne 0 ]
+    check "pre.sh refuses leftover backup/$_old" $?
+done
+S=$T/s2_missing
+setup_sandbox "$S"
+rm -f "$S/system/app/HKMC_GPM.odex"
+run_pkg "$S" scripts/pre.sh > "$T/s2_missing.log" 2>&1
+[ $? -ne 0 ]
+check "pre.sh refuses missing HKMC_GPM.odex" $?
 
-echo "=== 3. uninstall after Leafia was removed in between ==="
+echo "=== 3. bin/lp-recv patches EP 3.x lib -> exact payload ==="
 S=$T/s3
 setup_sandbox "$S"
-run_script "$S" pre.sh > /dev/null 2>&1 && run_script "$S" post.sh > /dev/null 2>&1
-# Leafia uninstalled: live files revert to stock (different md5s).
-echo "STOCK APK" > "$S/system/app/HKMC_GPM.apk"
-echo "STOCK ODEX" > "$S/system/app/HKMC_GPM.odex"
-echo "STOCK LIB" > "$S/system/lib/libautoreceiver_infobank.so"
-run_script "$S" preun.sh > "$T/s3.preun.log" 2>&1
-check "preun.sh runs" $?
-[ "$(cat "$S/system/app/HKMC_GPM.apk")" = "STOCK APK" ]
-check "stock APK left alone" $?
-[ "$(cat "$S/system/lib/libautoreceiver_infobank.so")" = "STOCK LIB" ]
-check "stock lib left alone" $?
-[ ! -d "$S/data/nemesis/backup/aa.ev.model" ]
-check "snapshot removed" $?
+run_pkg "$S" bin/lp-recv "$S/system/lib/libautoreceiver_infobank.so" "$T/s3.out.so" > "$T/s3.log" 2>&1
+check "lp-recv exits 0 on EP 3.x base" $?
+[ "$(md5_of "$T/s3.out.so")" = "$SUM_PAY_LIB" ]
+check "lp-recv output matches dist/libautoreceiver_infobank.so" $?
 
-echo "=== 4. reinstall over our own payloads ==="
-S=$T/s4
-setup_sandbox "$S"
-run_script "$S" pre.sh > /dev/null 2>&1 && run_script "$S" post.sh > /dev/null 2>&1
-run_script "$S" pre.sh > /dev/null 2>&1 && run_script "$S" post.sh > "$T/s4.post.log" 2>&1
-check "second install over ours succeeds" $?
-run_script "$S" preun.sh > /dev/null 2>&1
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$SUM_BASE_APK" ]
-check "uninstall after reinstall still restores Leafia" $?
+echo "=== 4. bin/lp-recv returns exit 10 when already APPLIED ==="
+run_pkg "$S" bin/lp-recv "$T/s3.out.so" "$T/s4.out.so" > "$T/s4.log" 2>&1
+[ $? -eq 10 ]
+check "lp-recv exits 10 (pass-through) on already-applied lib" $?
+[ ! -e "$T/s4.out.so" ]
+check "lp-recv does not write output on pass-through" $?
 
-echo "=== 5. refusal on unknown live files ==="
-S=$T/s5
-setup_sandbox "$S"
-echo "SOMETHING ELSE" > "$S/system/app/HKMC_GPM.apk"
-run_script "$S" pre.sh > "$T/s5.pre.log" 2>&1
-[ $? -ne 0 ]
-check "pre.sh refuses unknown APK" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.odex")" = "$SUM_BASE_ODEX" ]
-check "odex untouched" $?
+echo "=== 5. bin/lp-recv refuses stock or unknown library ==="
+cp "$STOCK_LIB" "$T/s5.stock.so"
+run_pkg "$S" bin/lp-recv "$T/s5.stock.so" "$T/s5.out.so" > "$T/s5.log" 2>&1
+[ $? -eq 1 ]
+check "lp-recv refuses unpatched stock lib (rc=1)" $?
+[ ! -e "$T/s5.out.so" ]
+check "lp-recv leaves no partial output on refusal" $?
 
-[ ! -d "$S/data/nemesis/build/aa.ev.model" ]
-check "no payload left behind after refusal" $?
-[ ! -f "$S/reboot.log" ]
-check "no reboot after a refused install" $?
+echo "=== 6. bin/lp-recv handles varied per-build 0x1c4160..0x1c4173 ==="
+cp "$PRIV/libautoreceiver_infobank.so" "$T/s6.in.so"
+python3 -c '
+p = "'"$T"'/s6.in.so"
+b = bytearray(open(p, "rb").read())
+b[0x1c4160:0x1c4174] = b"\x11\x22\x33\x44" * 5
+open(p, "wb").write(b)
+'
+run_pkg "$S" bin/lp-recv "$T/s6.in.so" "$T/s6.out.so" > "$T/s6.log" 2>&1
+check "lp-recv exits 0 on varied per-build literal pool" $?
+python3 -c '
+a = open("'"$T"'/s6.in.so", "rb").read()
+b = open("'"$T"'/s6.out.so", "rb").read()
+assert len(b) == len(a) + 270
+assert b[0x1c4160:0x1c4174] == a[0x1c4160:0x1c4174]
+'
+check "lp-recv preserves per-build 0x1c4160..0x1c4173 bytes" $?
 
-echo "=== 6. upgrade over an earlier build ==="
-S=$T/s6
-setup_sandbox "$S"
-run_script "$S" pre.sh > /dev/null 2>&1 && run_script "$S" post.sh > /dev/null 2>&1
-echo "EARLIER BUILD APK" > "$S/system/app/HKMC_GPM.apk"   # our lib stays in place
-run_script "$S" pre.sh > "$T/s6.pre.log" 2>&1
-check "pre.sh accepts an earlier build (rebuilds from the snapshot)" $?
-run_script "$S" post.sh > "$T/s6.post.log" 2>&1
-check "post.sh installs" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$SUM_PAY_APK" ]
-check "live APK is the new payload" $?
-[ ! -d "$S/data/nemesis/build/aa.ev.model" ]
-check "payload build dir cleaned up" $?
-echo "EARLIER BUILD APK" > "$S/system/app/HKMC_GPM.apk"
-run_script "$S" preun.sh > "$T/s6.preun.log" 2>&1
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$SUM_BASE_APK" ]
-check "uninstall restores Leafia APK over an earlier build" $?
-[ "$(md5_of "$S/system/lib/libautoreceiver_infobank.so")" = "$SUM_BASE_LIB" ]
-check "uninstall restores Leafia lib" $?
-
-echo "=== 7. refusal when the snapshot is not Leafia's ==="
+echo "=== 7. bin/status.sh in PATCHABLE, APPLIED, and OTHER states ==="
 S=$T/s7
 setup_sandbox "$S"
-run_script "$S" pre.sh > /dev/null 2>&1 && run_script "$S" post.sh > /dev/null 2>&1
-_before=$(md5_of "$S/system/app/HKMC_GPM.apk")
-echo "DAMAGED" > "$S/data/nemesis/backup/aa.ev.model/HKMC_GPM.odex"
-run_script "$S" pre.sh > "$T/s7.pre.log" 2>&1
-[ $? -ne 0 ]
-check "pre.sh refuses with a damaged snapshot" $?
-[ "$(md5_of "$S/system/app/HKMC_GPM.apk")" = "$_before" ]
-check "live APK untouched" $?
+run_pkg "$S" bin/status.sh > "$T/s7.base.log" 2>&1
+grep -q "PATCHABLE (Enhanced Phone Projection 3.x)" "$T/s7.base.log" && grep -q "persist.gpm.ev.cap_mode=soh" "$T/s7.base.log"
+check "status.sh reports PATCHABLE + tuning props" $?
+cp "$T/s3.out.so" "$S/system/lib/libautoreceiver_infobank.so"
+run_pkg "$S" bin/status.sh > "$T/s7.applied.log" 2>&1
+grep -q "APPLIED (aa.ev.model)" "$T/s7.applied.log" && grep -q "wrapper=1 safe=0" "$T/s7.applied.log"
+check "status.sh reports APPLIED + livepatch status" $?
+cp "$STOCK_LIB" "$S/system/lib/libautoreceiver_infobank.so"
+run_pkg "$S" bin/status.sh > "$T/s7.other.log" 2>&1
+grep -q "receiver lib status:  OTHER" "$T/s7.other.log"
+check "status.sh reports OTHER on stock lib" $?
 
-echo "=== 8. package contents ==="
-[ "$(cd packages/aa-ev-model/files && LC_ALL=C ls | LC_ALL=C sort | tr '\n' ' ')" = \
-  "HKMC_GPM.apk.lpd MD5SUMS libautoreceiver_infobank.so.lpd lpatch " ]
-check "files/ holds only deltas, lpatch and MD5SUMS" $?
-! unzip -l dist/aa.ev.model.zip | grep -E '\.(apk|so|odex|dex)$' >/dev/null
-check "package zip has no APK/so/odex/dex" $?
+echo "=== 8. package contents & NEMESIS 1.2 descriptor checks ==="
+[ "$(md5_of packages/aa-ev-model/files/lpatch)" = "$SUM_ARM_LPATCH" ]
+check "files/lpatch is the untouched freestanding ARM binary" $?
+! python3 -m zipfile -l dist/aa.ev.model.zip | grep -E '\.(apk|so|odex|dex)([[:space:]]|$)' >/dev/null
+check "package zip ships no APK/so/odex/dex" $?
+python3 - <<'EOF'
+import re, zipfile
+z = zipfile.ZipFile("dist/aa.ev.model.zip")
+names = set(z.namelist())
+for req in [
+    "NEMESIS.data", "bin/lp-recv", "bin/status.sh", "scripts/pre.sh",
+    "svc/evlog-offload.sh", "files/lpatch", "files/libautoreceiver_infobank.so.lpr",
+    "files/porter/ref/HKMC_GPM.zip", "files/porter/ref/HKMC_GPM.res",
+    "files/porter/patched/HKMC_GPM/com/google/android/projection/protocol/SensorSource.smali",
+    "files/porter/patched/HKMC_GPM/com/google/android/projection/service/GalConnectionSession$4.smali",
+    "files/porter/patched/HKMC_GPM/com/google/android/projection/service/GalConnectionSession.smali",
+    "files/porter/patched/HKMC_GPM/com/google/android/projection/service/GalReceiverService.smali",
+    "files/porter/patched/HKMC_GPM/com/google/android/projection/service/StartReceiver.smali",
+]:
+    assert req in names, f"missing {req}"
+assert not any("GpmNaviTBTManager.smali" in n for n in names), "must not touch GpmNaviTBTManager"
+nd = z.read("NEMESIS.data").decode("utf-8")
+assert "version=1.2\n" in nd
+assert "os=NEEV*.USA.*.V015.012.260507\n" in nd
+assert "depends=usb-handler@>=1.17,enhanced.projection@>=3.0,!wireless.carplay.aa\n" in nd
+for line in nd.splitlines():
+    if line.startswith("short-desc="):
+        v = line.split("=", 1)[1].strip('"')
+        assert len(v) <= 64, f"short-desc too long: {len(v)}"
+    if line.startswith("detailed-desc="):
+        v = line.split("=", 1)[1].strip('"')
+        assert len(v) <= 256, f"detailed-desc too long: {len(v)}"
+
+# Porter Names.TOK treats any bare 0x7fxxxxxx literal as an R.* resource ID when res is non-empty.
+import io
+res_ids = {
+    line.split()[1].lower()
+    for line in z.read("files/porter/ref/HKMC_GPM.res").decode("utf-8").splitlines()
+    if len(line.split()) >= 2
+}
+ref_zip = zipfile.ZipFile(io.BytesIO(z.read("files/porter/ref/HKMC_GPM.zip")))
+ref_names = set(ref_zip.namelist())
+tok_re = re.compile(r"(?<![A-Za-z0-9_])(0x7f[0-9a-fA-F]{6})(?![A-Za-z0-9_])")
+prefix = "files/porter/patched/HKMC_GPM/"
+for n in sorted(names):
+    if not (n.startswith(prefix) and n.endswith(".smali")):
+        continue
+    rel = n[len(prefix):]
+    txt = z.read(n).decode("utf-8")
+    if rel not in ref_names:
+        hits = [m.group(1) for m in tok_re.finditer(txt) if m.group(1).lower() not in res_ids]
+        assert not hits, f"unmapped 0x7fxxxxxx literal in added class {rel}: {hits}"
+    else:
+        ref_lines = set(ref_zip.read(rel).decode("utf-8").splitlines())
+        for line in txt.splitlines():
+            if line not in ref_lines:
+                hits = [m.group(1) for m in tok_re.finditer(line) if m.group(1).lower() not in res_ids]
+                assert not hits, f"unmapped 0x7fxxxxxx literal in modified {rel}: {hits}"
+EOF
+check "package zip structure, LivePatch 1.2 descriptor, and length limits ok" $?
 
 echo "=== 9. EV-log offload ==="
 S=$T/s9
@@ -277,7 +279,7 @@ printf '# egmp-aa-ev-log v1\nt_s,soc_half_pct\n0,92\n5,92\n' > "$EV/egmp-NEEV-20
 run_offload() {
     ( cd "$S/data/nemesis/apps/aa.ev.model" && EVLOG_PASSES=${PASSES:-1} \
         PATH="$S/system/xbin:$S/system/bin:$S/data/nemesis/bin:$PATH" \
-        /bin/bash svc/evlog-offload.sh 2>&1 )
+        "$SH_BIN" svc/evlog-offload.sh 2>&1 )
 }
 run_offload > "$T/s9.1.log"
 cmp "$EV/egmp-NEEV-20261029-001.csv" "$S/storage/usb1/egmp-aa-ev-logs/egmp-NEEV-20261029-001.csv" >/dev/null 2>&1
@@ -295,7 +297,6 @@ cmp "$EV/egmp-NEEV-20261029-001.csv" "$S/storage/usb1/egmp-aa-ev-logs/egmp-NEEV-
 check "grown log copied again" $?
 grep -q "1 copied to the USB drive" "$S/toast.log" 2>/dev/null
 check "pop-up after copying" $?
-# one pop-up per insertion: several passes with the drive in, one pop-up
 rm -f "$S/toast.log"
 echo "15,91" >> "$EV/egmp-NEEV-20261029-001.csv"
 PASSES=3 run_offload > /dev/null

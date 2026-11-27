@@ -28,6 +28,10 @@ import java.util.Locale;
  * stored or logged.
  */
 public final class NavProto {
+    private static int sOne = 1;
+    /** Runtime Integer.MAX_VALUE without a 0x7fffffff literal (Porter treats 0x7fxxxxxx as R.*). */
+    private static final long INT_MAX = (1L << 31) - sOne;
+
     /** Thrown for malformed or truncated input. */
     public static final class ParseException extends Exception {
         public ParseException(String msg) {
@@ -168,7 +172,7 @@ public final class NavProto {
                         kw = w > 0 && w < 10000000L ? (int) ((w + 500) / 1000) : -1;
                     } else if (t == ((3 << 3) | 0)) {
                         long v = c.varint();  // int64: -1 = none planned
-                        secs = v >= 0 && v < Integer.MAX_VALUE ? (int) v : -1;
+                        secs = v >= 0 && v < INT_MAX ? (int) v : -1;
                     } else {
                         c.skip(t);
                     }
@@ -252,7 +256,7 @@ public final class NavProto {
 
         int tag() throws ParseException {
             long t = varint();
-            if (t <= 0 || t > Integer.MAX_VALUE || (t >>> 3) == 0) {
+            if (t <= 0 || t > INT_MAX || (t >>> 3) == 0) {
                 throw new ParseException("bad tag");
             }
             return (int) t;

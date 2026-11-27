@@ -17,6 +17,10 @@ package com.google.android.projection.protocol;
  * 2 s, i.e. a bogus -65 kW), and there is no previous row to measure from.
  */
 final class EvRowAgg {
+    private static float sZeroF;
+    /** Runtime Float.NaN without a 0x7fc00000 literal (Porter treats 0x7fxxxxxx as R.*). */
+    private static final float NAN = sZeroF / sZeroF;
+
     private long refT = -1;
     private int refE = -1;
     private boolean refFromPreviousRow;
@@ -25,8 +29,8 @@ final class EvRowAgg {
     private int samples;
     private int speedN;
     private double speedSum;
-    private float speedMax = Float.NaN;
-    private float speedLast = Float.NaN;
+    private float speedMax = NAN;
+    private float speedLast = NAN;
 
     /** New file: forget everything, including the energy reference. */
     void reset() {
@@ -42,8 +46,8 @@ final class EvRowAgg {
         samples = 0;
         speedN = 0;
         speedSum = 0;
-        speedMax = Float.NaN;
-        speedLast = Float.NaN;
+        speedMax = NAN;
+        speedLast = NAN;
     }
 
     /** One sample: energyRaw <= 0 = unknown, speed NaN = unknown. */
@@ -77,7 +81,7 @@ final class EvRowAgg {
     }
 
     float speedAvg() {
-        return speedN == 0 ? Float.NaN : (float) (speedSum / speedN);
+        return speedN == 0 ? NAN : (float) (speedSum / speedN);
     }
 
     float speedMax() {
@@ -91,7 +95,7 @@ final class EvRowAgg {
     /** Battery power over the period in W (+ = charging), NaN if unknown. */
     float powerW(int whPerUnit) {
         if (!refFromPreviousRow || refE <= 0 || lastE <= 0 || lastT <= refT) {
-            return Float.NaN;
+            return NAN;
         }
         return (float) ((double) (lastE - refE) * whPerUnit * 3600000.0
                 / (lastT - refT));

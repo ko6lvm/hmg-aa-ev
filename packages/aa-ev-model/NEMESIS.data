@@ -1,11 +1,15 @@
 [nemesis]
-version=1.0
+version=1.2
 id=aa.ev.model
 name=AA EV routing, preconditioning and drive logs
-types=application,service
+type=application,service
+package-version=1.0.0
+short-desc="EV routing, preconditioning and logs for Android Auto."
+detailed-desc="Adds Google Maps EV routing (sensor 23), SOH capacity scaling, runtime persist.gpm.ev.* tuning, automatic DC battery preconditioning, and drive logging on top of Enhanced Phone Projection 3.x via NEMESIS LivePatch."
+os=NEEV*.USA.*.V015.012.260507
+models=neev*_us
+depends=usb-handler@>=1.17,enhanced.projection@>=3.0,!wireless.carplay.aa
 preinstall=scripts/pre.sh
-postinstall=scripts/post.sh
-preuninstall=scripts/preun.sh
 
 [app.0]
 kind=sh
@@ -18,3 +22,16 @@ kind=sh
 path=svc/evlog-offload.sh
 uid=root
 mode=restart
+
+[patch.1]
+target=/system/app/HKMC_GPM.odex
+engine=dex
+app=HKMC_GPM
+pack=files/porter
+stop=com.google.android.projection.sink
+
+[patch.2]
+target=/system/lib/libautoreceiver_infobank.so
+engine=exec
+tool=bin/lp-recv
+stop=com.google.android.projection.sink

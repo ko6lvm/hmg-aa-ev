@@ -1,0 +1,61 @@
+#!/system/bin/sh
+# LivePatch exec tool: lp-recv <in> <out>. Exit 10 = <in> is already patched.
+in="$1"
+out="$2"
+LPATCH=./files/lpatch
+LPR=./files/libautoreceiver_infobank.so.lpr
+
+if [ -z "$in" ] || [ -z "$out" ] || [ ! -s "$in" ]; then
+    echo "lp-recv: invalid input file"
+    exit 1
+fi
+if [ ! -s "$LPATCH" ] || [ ! -s "$LPR" ]; then
+    echo "lp-recv: missing lpatch or recipe"
+    exit 1
+fi
+chmod 755 "$LPATCH" 2>/dev/null || true
+
+_chk=$("$LPATCH" check "$LPR" "$in" 2>/dev/null) && case "$_chk" in
+    *"status=APPLIED"*) exit 10 ;;
+esac
+
+tmp="${out}.pad.$$"
+trap 'rm -f "$tmp" 2>/dev/null || true' EXIT
+rm -f "$tmp" "$out" 2>/dev/null || true
+if ! cp -f "$in" "$tmp" 2>/dev/null || ! dd if=/dev/zero bs=270 count=1 >> "$tmp" 2>/dev/null; then
+    echo "lp-recv: could not prepare padded copy of $in"
+    exit 1
+fi
+
+_chk=$("$LPATCH" check "$LPR" "$tmp" 2>/dev/null) || {
+    echo "lp-recv: input libautoreceiver_infobank.so is not EP 3.x NEEV 260507 base"
+    exit 1
+}
+case "$_chk" in
+    *"status=PATCHABLE"*) ;;
+    *)
+        echo "lp-recv: input libautoreceiver_infobank.so is not EP 3.x NEEV 260507 base"
+        exit 1
+        ;;
+esac
+
+if ! "$LPATCH" apply "$LPR" "$tmp" "$out" >/dev/null 2>&1; then
+    rm -f "$out" 2>/dev/null || true
+    echo "lp-recv: lpatch apply failed"
+    exit 1
+fi
+rm -f "$tmp" 2>/dev/null || true
+
+_chk=$("$LPATCH" check "$LPR" "$out" 2>/dev/null) || {
+    rm -f "$out" 2>/dev/null || true
+    echo "lp-recv: output verification failed"
+    exit 1
+}
+case "$_chk" in
+    *"status=APPLIED"*) exit 0 ;;
+    *)
+        rm -f "$out" 2>/dev/null || true
+        echo "lp-recv: output did not verify as APPLIED"
+        exit 1
+        ;;
+esac

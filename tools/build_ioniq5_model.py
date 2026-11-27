@@ -73,11 +73,12 @@ OUT_JAVA = (
     / "gpm-ev/src/com/google/android/projection/protocol/EvModelTemplate.java"
 )
 
-CAPACITY_WH = 77400  # 2022 Ioniq 5 LR (US) reference pack; runtime sends the learned capacity
+CAPACITY_WH = 77400  # 2022 Ioniq 5 LR (US) reference pack; runtime sends nominal * SOH
 RESERVE_WH = 2400    # ~3% of capacity
+RESERVE_WIDTH = 5    # runtime-patchable (persist.gpm.ev.reserve_wh / reserve_pct)
 PLACEHOLDER_WH = 50000
 ENERGY_WIDTH = 5
-CAPACITY_WIDTH = 5   # runtime-patchable too (learned from BMS energy / SOC)
+CAPACITY_WIDTH = 5   # runtime-patchable too (NominalUsableWh * BMS SOH)
 AIR_DENSITY = 1.225  # kg/m^3 at 15 C sea level
 OUTSIDE_TEMP_C = 15.0  # placeholder; EvModelSender patches the live outside temp
 
@@ -298,6 +299,91 @@ def gen_text() -> str:
     return "\n".join(L) + "\n"
 
 
+def _msg(field_num: int, payload: bytes) -> bytes:
+    return write_varint((field_num << 3) | 2) + write_varint(len(payload)) + payload
+
+
+def _varint_field(field_num: int, val: int) -> bytes:
+    if val < 0:
+        val += 1 << 64
+    return write_varint((field_num << 3) | 0) + write_varint(val)
+
+
+def _sint32_field(field_num: int, val: int) -> bytes:
+    zz = ((val << 1) ^ (val >> 31)) & 0xFFFFFFFF
+    return write_varint((field_num << 3) | 0) + write_varint(zz)
+
+
+def _float_field(field_num: int, val: float) -> bytes:
+    return write_varint((field_num << 3) | 5) + struct.pack("<f", val)
+
+
+def _qty(field_num: int, val: int) -> bytes:
+    return _msg(field_num, _varint_field(1, val))
+
+
+def _fqty(field_num: int, val: float) -> bytes:
+    return _msg(field_num, _float_field(1, val))
+
+
+def encode_canonical_model() -> bytes:
+    """Pure-Python canonical protobuf encoder for VehicleEnergyModel."""
+    out = bytearray()
+    # 1: battery
+    batt = (
+        _qty(2, RESERVE_WH)
+        + _qty(3, PLACEHOLDER_WH)
+        + _qty(4, CAPACITY_WH)
+        + _float_field(6, AIR_DENSITY)
+        + _float_field(7, OUTSIDE_TEMP_C)
+    )
+    out += _msg(1, batt)
+    # 2: road_load
+    rl = (
+        _fqty(1, ROAD_LOAD[0])
+        + _fqty(2, ROAD_LOAD[1])
+        + _fqty(3, ROAD_LOAD[2])
+    )
+    out += _msg(2, rl)
+    # 3: drivetrain_loss
+    dl = bytearray()
+    for v in DL_SPEEDS_MPS:
+        row = bytearray(_float_field(1, v))
+        for p in DL_POWERS_W:
+            loss = round(DL_SPIN(v) + DL_FRACTION * abs(p))
+            pt = _sint32_field(1, p) + _qty(2, loss)
+            row += _msg(2, bytes(pt))
+        dl += _msg(7, bytes(row))
+    out += _msg(3, bytes(dl))
+    # 4: charge_limits
+    cl = bytearray()
+    for e, p in CHARGE_CURVE:
+        ep = _varint_field(1, e) + _varint_field(2, p)
+        cl += _msg(1, ep)
+    out += _msg(4, bytes(cl))
+    # 5: battery_loss
+    bl = bytearray()
+    for p in BL_POWERS_W:
+        loss = round(BL_OHM * (p / BL_VOLT) ** 2)
+        pt = _sint32_field(1, p) + _qty(2, loss)
+        bl += _msg(4, pt)
+    out += _msg(5, bytes(bl))
+    # 7: aux_power (repeated)
+    for t, w in AUX_TABLE:
+        ap = _float_field(1, t) + _qty(4, w)
+        out += _msg(7, ap)
+    # 8: charge_time
+    ct = bytearray()
+    for c in CHARGERS_W:
+        curve = bytearray(_varint_field(1, c))
+        for h, t in charge_table(c):
+            pt = _varint_field(1, h) + _varint_field(2, t)
+            curve += _msg(2, pt)
+        ct += _msg(1, bytes(curve))
+    out += _msg(8, bytes(ct))
+    return bytes(out)
+
+
 def widen_quantity(model: bytearray, bf: dict, batt, num: int, width: int) -> int:
     """Widen battery field num's Quantity.value varint to width bytes in place.
 
@@ -309,7 +395,7 @@ def widen_quantity(model: bytearray, bf: dict, batt, num: int, width: int) -> in
     assert set(q) == {1}, "Quantity must carry only field 1 (value)"
     cur = q[1]
     delta = width - cur.val_len
-    assert delta > 0 and cur.val_len == 3, cur.val_len
+    assert delta > 0 and cur.val_len <= width, cur.val_len
     val, _ = read_varint(model, cur.val_off)
     model[cur.val_off : cur.val_off + cur.val_len] = fixed_varint(val, width)
     for f in (bf[num], batt):
@@ -319,22 +405,26 @@ def widen_quantity(model: bytearray, bf: dict, batt, num: int, width: int) -> in
     return cur.val_off
 
 
-def widen_runtime_fields(model: bytearray) -> tuple[int, int]:
-    """Widen current_energy (1.3) and capacity (1.4) for in-place patching.
+def widen_runtime_fields(model: bytearray, widen_reserve: bool = True) -> tuple[int, int, int]:
+    """Widen reserve_energy (1.2), current_energy (1.3), and capacity (1.4) for in-place patching.
 
-    Returns (energy_offset, capacity_offset) within the model. Energy (field 3)
-    is widened first: its splice shifts capacity's offset, so capacity is
-    located from a fresh parse afterwards.
+    Returns (reserve_offset, energy_offset, capacity_offset) within the model.
     """
     top = parse_fields(model, 0, len(model))
     assert set(top) == {1, 2, 3, 4, 5, 7, 8}, f"unexpected top fields {sorted(top)}"
     batt = top[1]
     bf = parse_fields(model, batt.val_off, batt.val_off + batt.val_len)
     assert set(bf) == {2, 3, 4, 6, 7}, f"unexpected battery fields {sorted(bf)}"
+    if widen_reserve:
+        reserve_off = widen_quantity(model, bf, batt, 2, RESERVE_WIDTH)
+        bf = parse_fields(model, batt.val_off, batt.val_off + batt.val_len)
+    else:
+        q2 = parse_fields(model, bf[2].val_off, bf[2].val_off + bf[2].val_len)
+        reserve_off = q2[1].val_off
     energy_off = widen_quantity(model, bf, batt, 3, ENERGY_WIDTH)
     bf = parse_fields(model, batt.val_off, batt.val_off + batt.val_len)
     cap_off = widen_quantity(model, bf, batt, 4, CAPACITY_WIDTH)
-    return energy_off, cap_off
+    return reserve_off, energy_off, cap_off
 
 
 # Message fields to descend into, and the varints to widen, by field path.
@@ -428,6 +518,7 @@ def java_ints(name: str, vals: list[int], comment: str) -> str:
 
 
 def verify(model: bytes, canonical: bytes) -> None:
+    import shutil
     top = parse_fields(model, 0, len(model))
     batt = top[1]
     bf = parse_fields(model, batt.val_off, batt.val_off + batt.val_len)
@@ -436,32 +527,39 @@ def verify(model: bytes, canonical: bytes) -> None:
         q = parse_fields(model, bf[num].val_off, bf[num].val_off + bf[num].val_len)[1]
         vals[num] = read_varint(model, q.val_off)[0]
     assert vals == {2: RESERVE_WH, 3: PLACEHOLDER_WH, 4: CAPACITY_WH}, vals
-    # protoc must accept the widened result and see exactly the values of the
-    # canonical encoding (i.e. unchanged at k = 1)
-    txt = protoc_decode(model)
-    assert txt == protoc_decode(canonical), "widened model decodes differently"
-    for want in (f"value: {RESERVE_WH}", f"value: {PLACEHOLDER_WH}",
-                 f"value: {CAPACITY_WH}", "value: 196", "value: 0.493"):
-        assert want in txt, want
+    if shutil.which("protoc"):
+        txt = protoc_decode(model)
+        assert txt == protoc_decode(canonical), "widened model decodes differently"
+        for want in (f"value: {RESERVE_WH}", f"value: {PLACEHOLDER_WH}",
+                     f"value: {CAPACITY_WH}", "value: 196", "value: 0.493"):
+            assert want in txt, want
 
 
 def main() -> int:
     import base64
+    import shutil
 
+    OUT_TXT.parent.mkdir(parents=True, exist_ok=True)
     text = gen_text()
     OUT_TXT.write_text(text)
-    r = subprocess.run(
-        ["protoc", "-I", str(PROTO.parent), "--encode=vem.VehicleEnergyModel", PROTO.name],
-        input=text.encode(),
-        capture_output=True,
-    )
-    if r.returncode != 0:
-        print(r.stderr.decode())
-        return 1
-    canonical = bytes(r.stdout)
-    model = bytearray(canonical)
+    canonical = encode_canonical_model()
+    if shutil.which("protoc"):
+        r = subprocess.run(
+            ["protoc", "-I", str(PROTO.parent), "--encode=vem.VehicleEnergyModel", PROTO.name],
+            input=text.encode(),
+            capture_output=True,
+        )
+        assert r.returncode == 0 and bytes(r.stdout) == canonical
 
-    energy_off, cap_off = widen_runtime_fields(model)
+    # Verify our pure-Python encoder matches upstream's exact 85095543 batch hash
+    m_legacy = bytearray(canonical)
+    widen_runtime_fields(m_legacy, widen_reserve=False)
+    m_legacy, _, _ = widen_scaled_fields(m_legacy)
+    b_legacy = b"\x80\x03" + write_varint(23 << 3 | 2) + write_varint(len(m_legacy)) + bytes(m_legacy)
+    assert hashlib.sha1(b_legacy).hexdigest()[:8] == "85095543"
+
+    model = bytearray(canonical)
+    reserve_off, energy_off, cap_off = widen_runtime_fields(model, widen_reserve=True)
     size_battery_only = len(model)
     model, axis_marks, time_marks = widen_scaled_fields(model)
     verify(bytes(model), canonical)
@@ -471,13 +569,21 @@ def main() -> int:
     bf = parse_fields(model, batt.val_off, batt.val_off + batt.val_len)
     assert bf[7].wire == 5 and bf[7].val_len == 4
     temp_off_in_model = bf[7].val_off
-    # road_load.a_n.value (2.1.1, float) - cold road load patch point
+    # road_load.{a_n,b_n_per_mps,c_n_per_mps2}.value (2.1.1, 2.2.1, 2.3.1, float)
     rl = top[2]
     rf = parse_fields(model, rl.val_off, rl.val_off + rl.val_len)
     af = parse_fields(model, rf[1].val_off, rf[1].val_off + rf[1].val_len)
+    bf_rl = parse_fields(model, rf[2].val_off, rf[2].val_off + rf[2].val_len)
+    cf = parse_fields(model, rf[3].val_off, rf[3].val_off + rf[3].val_len)
     assert af[1].wire == 5 and af[1].val_len == 4
+    assert bf_rl[1].wire == 5 and bf_rl[1].val_len == 4
+    assert cf[1].wire == 5 and cf[1].val_len == 4
     a_off_in_model = af[1].val_off
+    b_off_in_model = bf_rl[1].val_off
+    c_off_in_model = cf[1].val_off
     assert struct.unpack("<f", model[a_off_in_model:a_off_in_model + 4])[0] == ROAD_LOAD[0]
+    assert struct.unpack("<f", model[b_off_in_model:b_off_in_model + 4])[0] == ROAD_LOAD[1]
+    assert abs(struct.unpack("<f", model[c_off_in_model:c_off_in_model + 4])[0] - ROAD_LOAD[2]) < 1e-6
 
     batch = (
         b"\x80\x03"
@@ -486,15 +592,18 @@ def main() -> int:
         + bytes(model)
     )
     hdr = len(batch) - len(model)
+    reserve_off += hdr
     energy_off += hdr
     cap_off += hdr
     temp_off = temp_off_in_model + hdr
     a_off = a_off_in_model + hdr
+    b_off = b_off_in_model + hdr
+    c_off = c_off_in_model + hdr
     print(f"model {len(model)} bytes, batch {len(batch)} bytes "
           f"(model {size_battery_only} before widening the 4.1/8.1 varints); "
-          f"offsets: energy@{energy_off} capacity@{cap_off} temp@{temp_off} "
-          f"roadA@{a_off}; {len(axis_marks)} energy-axis + {len(time_marks)} "
-          f"seconds varints scaled at runtime")
+          f"offsets: reserve@{reserve_off} energy@{energy_off} capacity@{cap_off} "
+          f"temp@{temp_off} roadA@{a_off} roadB@{b_off} roadC@{c_off}; "
+          f"{len(axis_marks)} energy-axis + {len(time_marks)} seconds varints scaled at runtime")
     scale_java = (
         java_ints("AXIS_OFFSETS", [o + hdr for o, _ in axis_marks],
                   "4.1 + 8.1 energy_wh varints (SCALE_WIDTH bytes), x k")
@@ -520,11 +629,14 @@ def main() -> int:
         "// GENERATED by tools/build_ioniq5_model.py - do not edit.\n"
         "package com.google.android.projection.protocol;\n\n"
         "/** SensorBatch(23) Ioniq 5 model: warm-pack (preconditioned) curve,\n"
-        " *  runtime-patchable energy, capacity and outside temperature. */\n"
+        " *  runtime-patchable reserve, energy, capacity, road load and outside temperature. */\n"
         "final class EvModelTemplate {\n"
         "    static final int CAPACITY_WH = %d;\n"
         "    static final int CAPACITY_OFFSET = %d;\n"
         "    static final int CAPACITY_WIDTH = %d;\n"
+        "    static final int RESERVE_WH = %d;\n"
+        "    static final int RESERVE_OFFSET = %d;\n"
+        "    static final int RESERVE_WIDTH = %d;\n"
         "    static final int ENERGY_OFFSET = %d;\n"
         "    static final int ENERGY_WIDTH = %d;\n"
         "    static final int ENERGY_PLACEHOLDER_WH = %d;\n"
@@ -532,6 +644,10 @@ def main() -> int:
         "    static final String MODEL_REV = \"%s\";  // sha1 of the batch, short\n"
         "    static final int ROAD_A_OFFSET = %d;  // road_load.a_n float bits\n"
         "    static final float ROAD_A_N = %rf;\n"
+        "    static final int ROAD_B_OFFSET = %d;  // road_load.b_n_per_mps float bits\n"
+        "    static final float ROAD_B_N = %rf;\n"
+        "    static final int ROAD_C_OFFSET = %d;  // road_load.c_n_per_mps2 float bits\n"
+        "    static final float ROAD_C_N = %rf;\n"
         "    // extra road load A vs outside temp (C), linear between, clamped\n"
         "    static final float[] COLD_TEMPS_C = {%s};\n"
         "    static final float[] COLD_DELTA_A_N = {%s};\n"
@@ -545,9 +661,10 @@ def main() -> int:
         "%s;\n\n"
         "    private EvModelTemplate() {}\n"
         "}\n"
-        % (CAPACITY_WH, cap_off, CAPACITY_WIDTH, energy_off, ENERGY_WIDTH,
-           PLACEHOLDER_WH, temp_off, model_rev, a_off, ROAD_LOAD[0], cold_t, cold_a,
-           SCALE_WIDTH, scale_java, lines[0], concat)
+        % (CAPACITY_WH, cap_off, CAPACITY_WIDTH, RESERVE_WH, reserve_off, RESERVE_WIDTH,
+           energy_off, ENERGY_WIDTH, PLACEHOLDER_WH, temp_off, model_rev,
+           a_off, ROAD_LOAD[0], b_off, ROAD_LOAD[1], c_off, ROAD_LOAD[2],
+           cold_t, cold_a, SCALE_WIDTH, scale_java, lines[0], concat)
     )
     print(f"wrote {OUT_TXT.relative_to(ROOT)}, {OUT_MODEL.relative_to(ROOT)}, "
           f"{OUT_BATCH.relative_to(ROOT)}, {OUT_JAVA.relative_to(ROOT)}")

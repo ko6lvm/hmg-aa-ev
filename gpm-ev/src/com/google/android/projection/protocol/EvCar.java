@@ -41,6 +41,10 @@ import com.hkmc.cluster.NavigationClusterListener;
 final class EvCar {
     private static final String TAG = "EvCar";
 
+    private static float sZeroF;
+    /** Runtime Float.NaN without a 0x7fc00000 literal (Porter treats 0x7fxxxxxx as R.*). */
+    static final float FLOAT_NAN = sZeroF / sZeroF;
+
     static final int HEV_INVALID16 = 0xffff;
 
     private static final String HEV_SERVICE = "com.hkmc.micom.hev";
@@ -50,9 +54,10 @@ final class EvCar {
     private static final String HCAN_SERVICE = "tm_hscan_service";
     private static final String HCAN_TOKEN =
             "com.hkmc.telematics.hscan.tm_interface.ITM_HSCANService";
-    private static final int HCAN_TX_GET_CAR_SPEED = 0x0b;  // getCarSpeed(B)F
-    private static final int HCAN_TX_GET_VIN = 0x2f;        // getVIN()String
-    private static final int HCAN_TX_GET_SOH = 0xd6;        // getXEV_Bms_GDS_SOH
+    private static final int HCAN_TX_GET_CAR_SPEED = 0x0b;       // getCarSpeed(B)F
+    private static final int HCAN_TX_GET_VIN = 0x2f;             // getVIN()String
+    private static final int HCAN_TX_REMAIN_BATT_PCT = 0x4a;     // remainBatteryPercentage()F
+    private static final int HCAN_TX_GET_SOH = 0xd6;             // getXEV_Bms_GDS_SOH()I
 
     private static final String DATC_SERVICE = "com.hkmc.micom.datc";
     private static final String DATC_TOKEN = "com.hkmc.datc.IDATCService";
@@ -75,6 +80,7 @@ final class EvCar {
 
     // Navigation.BATTERY_INFO_RX packet indices (see
     // com.hkmc.micom.protocol.Navigation$BATTERY_INFO_RX).
+    private static final int IDX_SOCDIS = 0;          // XEV_SOCDIS, 0.5% steps
     private static final int IDX_MIN_BATT_TEMP = 1;   // XEV_MIN_BATT_TEMP, C
     private static final int IDX_EV_AVLBL_ENRG = 2;   // EV_AVLBL_ENRG, 2 Wh steps
     private static final int IDX_OUT_TEMP = 4;        // DATC_OUT_TEMP_SNSR raw
@@ -83,6 +89,7 @@ final class EvCar {
     private static final long NAV_FRESH_MS = 30000;
     private static final long NAV_POLL_MS = 4000;
     private static final long GPS_FRESH_NS = 10000L * 1000000L;
+    private static final long SOH_RETRY_MS = 10000L;
 
     private static volatile IBinder sHev;
     private static volatile IBinder sHcan;
@@ -92,7 +99,10 @@ final class EvCar {
     private static final int[] sHevVal = new int[256];
     private static final long[] sHevAt = new long[256];  // 0 = never read
 
-    private static volatile int sSohRaw = Integer.MIN_VALUE;  // until > 0
+    private static volatile int sSohRaw = Integer.MIN_VALUE;         // 50..100 once valid
+    private static volatile int sSohLastLogged = Integer.MIN_VALUE;
+    private static volatile long sSohTriedAt;
+    private static volatile boolean sSohTried;
     private static volatile String sVinModel;                 // null = not read
 
     private EvCar() {}
@@ -162,21 +172,57 @@ final class EvCar {
     /** Display speed in km/h (hscan getCarSpeed unit 0), NaN if unknown. */
     static float speedKph() {
         float v = hscanFloat(HCAN_TX_GET_CAR_SPEED, 0);
-        return Float.isNaN(v) || v < 0 || v > 400 ? Float.NaN : v;
+        return Float.isNaN(v) || v < 0 || v > 400 ? FLOAT_NAN : v;
     }
 
-    /** BMS SOH raw; re-read until it reports a value (it reads 0 at boot). */
+    /**
+     * BMS SOH % (50..100), or -1 if unknown/invalid (0 at boot, 255 sentinel in
+     * OEM EVServiceBody). Retries at most every SOH_RETRY_MS until valid, then
+     * caches for the process lifetime.
+     */
     static int sohRaw() {
         int s = sSohRaw;
-        if (s <= 0) {
-            int v = hscanInt(HCAN_TX_GET_SOH);
-            if (v != s) {
-                Log.i(TAG, "BMS SOH raw: " + v);
-            }
-            sSohRaw = v;
-            s = v;
+        if (s >= 50 && s <= 100) {
+            return s;
         }
-        return s;
+        long now = SystemClock.elapsedRealtime();
+        if (sSohTried && now - sSohTriedAt < SOH_RETRY_MS) {
+            return -1;
+        }
+        sSohTriedAt = now;
+        sSohTried = true;
+        return recordSohReading(hscanInt(HCAN_TX_GET_SOH));
+    }
+
+    /** Package-private for host tests: latch 50..100 only, log state changes. */
+    static int recordSohReading(int v) {
+        int s = sSohRaw;
+        if (s >= 50 && s <= 100) {
+            return s;
+        }
+        if (v != sSohLastLogged) {
+            Log.i(TAG, "BMS SOH raw: " + v);
+            sSohLastLogged = v;
+        }
+        if (v >= 50 && v <= 100) {
+            sSohRaw = v;
+            return v;
+        }
+        return -1;
+    }
+
+    /** Package-private for host tests. */
+    static void resetSohCacheForTest() {
+        sSohRaw = Integer.MIN_VALUE;
+        sSohLastLogged = Integer.MIN_VALUE;
+        sSohTriedAt = 0;
+        sSohTried = false;
+    }
+
+    /** Raw BMS SOC in % (hscan remainBatteryPercentage txn 0x4a), NaN if unknown. */
+    static float bmsSocPct() {
+        float v = hscanFloat(HCAN_TX_REMAIN_BATT_PCT);
+        return Float.isNaN(v) || v <= 0f || v > 100f ? FLOAT_NAN : v;
     }
 
     /**
@@ -204,20 +250,19 @@ final class EvCar {
         return b;
     }
 
-    /** hscan float getter with one byte argument, NaN on failure. */
-    private static float hscanFloat(int txn, int arg) {
+    /** hscan float getter without arguments, NaN on failure. */
+    private static float hscanFloat(int txn) {
         try {
             IBinder b = hscan();
             if (b == null) {
-                return Float.NaN;
+                return FLOAT_NAN;
             }
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
             try {
                 data.writeInterfaceToken(HCAN_TOKEN);
-                data.writeByte((byte) arg);
                 if (!b.transact(txn, data, reply, 0)) {
-                    return Float.NaN;
+                    return FLOAT_NAN;
                 }
                 reply.readException();
                 return reply.readFloat();
@@ -227,7 +272,34 @@ final class EvCar {
             }
         } catch (Throwable t) {
             sHcan = null;
-            return Float.NaN;
+            return FLOAT_NAN;
+        }
+    }
+
+    /** hscan float getter with one byte argument, NaN on failure. */
+    private static float hscanFloat(int txn, int arg) {
+        try {
+            IBinder b = hscan();
+            if (b == null) {
+                return FLOAT_NAN;
+            }
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(HCAN_TOKEN);
+                data.writeByte((byte) arg);
+                if (!b.transact(txn, data, reply, 0)) {
+                    return FLOAT_NAN;
+                }
+                reply.readException();
+                return reply.readFloat();
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        } catch (Throwable t) {
+            sHcan = null;
+            return FLOAT_NAN;
         }
     }
 
@@ -289,6 +361,7 @@ final class EvCar {
     private static NavigationCluster sNavCluster;
     private static long sNavPolledAt;
     private static volatile long sNavPacketAt;
+    private static volatile int sSocDis = -1;
     private static volatile int sPackTempC = Integer.MIN_VALUE;
     private static volatile int sOutTempRaw = Integer.MIN_VALUE;
     private static volatile int sAvlblEnrg = -1;
@@ -303,6 +376,8 @@ final class EvCar {
                         if (d == null || d.length <= IDX_DTE_ADD) {
                             return;
                         }
+                        int soc = d[IDX_SOCDIS] & 0xff;
+                        sSocDis = soc <= 200 ? soc : -1;
                         sPackTempC = (byte) d[IDX_MIN_BATT_TEMP];
                         sOutTempRaw = d[IDX_OUT_TEMP] & 0xff;
                         sAvlblEnrg = d[IDX_EV_AVLBL_ENRG];
@@ -366,9 +441,15 @@ final class EvCar {
     static float outsideTempC() {
         int raw = outTempRaw();
         if (raw < 0 || raw >= 0xfe) {
-            return Float.NaN;
+            return FLOAT_NAN;
         }
         return raw * 0.5f - 40f;
+    }
+
+    /** XEV_SOCDIS from a fresh packet (0.5% steps, 0..200), -1 if unknown. */
+    static int navSocHalfPct() {
+        int s = sSocDis;
+        return navFresh() && s >= 0 && s <= 200 ? s : -1;
     }
 
     /** EV_AVLBL_ENRG from a fresh packet, -1 if unknown. */
@@ -387,7 +468,19 @@ final class EvCar {
                 + "C, out raw " + sOutTempRaw + ", dte=" + sDteBase + "+" + sDteAdd + "km";
     }
 
-    // ---- energy ----------------------------------------------------------------
+    // ---- energy / SOC ----------------------------------------------------------
+
+    /**
+     * Display SOC in 0.5% steps (0..200; HEV 0x19 DISPLAY_SOC, falling back
+     * to a fresh nav packet's XEV_SOCDIS). -1 if neither is valid.
+     */
+    static int socHalfPct(long maxAgeMs) {
+        int half = hev(0x19, maxAgeMs);
+        if (half < 0 || half > 200) {
+            half = navSocHalfPct();
+        }
+        return half >= 0 && half <= 200 ? half : -1;
+    }
 
     /**
      * BMS remaining usable energy raw (HEV 0x31 ENERGYMAP_1000MS, 2 Wh steps;
@@ -446,7 +539,7 @@ final class EvCar {
         try {
             IBinder b = datc();
             if (b == null) {
-                return Float.NaN;
+                return FLOAT_NAN;
             }
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -454,18 +547,18 @@ final class EvCar {
                 data.writeInterfaceToken(DATC_TOKEN);
                 data.writeInt(flag);
                 if (!b.transact(DATC_TX_GET_VR_CLIMATE_STATUS, data, reply, 0)) {
-                    return Float.NaN;
+                    return FLOAT_NAN;
                 }
                 reply.readException();
                 float v = reply.readFloat();
-                return v < 0 || Float.isNaN(v) || Float.isInfinite(v) ? Float.NaN : v;
+                return v < 0 || Float.isNaN(v) || Float.isInfinite(v) ? FLOAT_NAN : v;
             } finally {
                 data.recycle();
                 reply.recycle();
             }
         } catch (Throwable t) {
             sDatc = null;
-            return Float.NaN;
+            return FLOAT_NAN;
         }
     }
 
@@ -630,6 +723,57 @@ final class EvCar {
                     .invoke(null);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * Read an Android SystemProperty (e.g. persist.gpm.ev.*), falling back to
+     * JVM System.getProperty for host tests. Never throws.
+     */
+    static String prop(String key) {
+        try {
+            String v = (String) Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String.class, String.class)
+                    .invoke(null, key, "");
+            if (v != null && v.length() > 0) {
+                return v.trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            String v = System.getProperty(key, "");
+            return v != null ? v.trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static int propInt(String key, int def, int min, int max) {
+        String s = prop(key);
+        if (s.length() == 0) {
+            return def;
+        }
+        try {
+            int v = Integer.parseInt(s);
+            return v < min ? min : (v > max ? max : v);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    static float propFloat(String key, float def, float min, float max) {
+        String s = prop(key);
+        if (s.length() == 0) {
+            return def;
+        }
+        try {
+            float v = Float.parseFloat(s);
+            if (Float.isNaN(v) || Float.isInfinite(v)) {
+                return def;
+            }
+            return v < min ? min : (v > max ? max : v);
+        } catch (Throwable ignored) {
+            return def;
         }
     }
 }

@@ -1,73 +1,63 @@
 #!/usr/bin/env python3
-"""Apply the EV smali edits to a copy of the Leafia v1.0.5 GPM smali tree.
+"""Apply EV smali edits onto stock HKMC_GPM ref smali and emit a NEMESIS 1.17 LivePatch dex pack.
 
-Creates build/gpm-smali from private/car-current-leafia105/smali-gpm, installs
-the compiled EvModelSender/EvModelTemplate classes, and edits SensorSource.smali:
+Extracts private/car-current-ep30/porter-ref/HKMC_GPM.zip into build/gpm-smali,
+installs the compiled gpm-ev classes, applies zero-conflict hooks (never
+touching any method modified by Enhanced Phone Projection 3.x), and writes
+build/porter-pack/{ref,patched/HKMC_GPM} for NEMESIS LivePatch engine=dex:
 
-  1. init(): force fuel types {10 (FUEL_TYPE_ELECTRIC)} and EV connectors
-     {4 (COMBO_1), 1 (J1772)} instead of the UNKNOWN arrays GalReceiver passes.
-  2. init(): after the normal sensor registration loop, register sensor 23
-     (SENSOR_VEHICLE_ENERGY_MODEL_DATA) and start EvModelSender.
-  3. shutdown(): stop EvModelSender before nativeShutdown() frees the native
-     SensorSource object.
-  4. New method sendRawMessage([B)I: exposes nativeReportDiagnosticsData so
-     EvModelSender can queue a whole raw AA message (the patched library
-     tail-branches it into ProtocolEndpointBase::queueOutgoing).
+  SensorSource.smali (untouched by EP 3.x):
+    1. init(): force fuelTypes={10 (ELECTRIC)} and evConnectors={4 (COMBO_1), 1 (J1772)}
+       unless persist.gpm.ev.off=1.
+    2. init(): register sensor 23 and start EvModelSender unless persist.gpm.ev.off=1.
+    3. shutdown(): stop EvModelSender before nativeShutdown().
+    4. sendRawMessage([B)I: raw AA message send via nativeReportDiagnosticsData.
+    5. shutdown(): stop Precond before nativeShutdown().
 
-  5. shutdown(): also stop Precond (cancel an owned preconditioning request).
+  GalConnectionSession$4.smali (EP 3.x edits only onNextTurnDistance):
+    6. onNextTurn(String, int, int, byte[], int, int): intercept p3 == 0x21
+       (NAVDUMP from our libautoreceiver_infobank.so pre-hook), forward p1 to
+       Precond.onNavDump(p1) + log NAVDUMP, and return before GpmNaviTBTManager.
+    7. onStatus(I): call Precond.onNavStatus(p1) after d.ao(p1) validation.
 
-and GpmNaviTBTManager.smali (automatic battery preconditioning, see
-docs/PRECONDITIONING.md; every call wrapped in a catch-all so a Precond
-failure can never break navigation):
+  GalConnectionSession.smali (EP 3.x edits only <init>):
+    8. clearSession(): call Precond.stop() on AA session teardown.
 
-  6. <init>(Context): Precond.onSessionStart(ctx) -- thread + stale-journal
-     recovery (cancel only).
-  7. onNextTurn(): Precond.onNavDump(p1) in the type 0x21 (NAVDUMP) branch,
-     before Leafia's log + return.
-  8. onStatus(I): Precond.onNavStatus(p1) on entry.
-  9. destroy(): Precond.stop() on entry (AA session teardown,
-     GalConnectionSession.clearSession()).
+  GalReceiverService.smali (EP 3.x edits only setOemNaviGuidance):
+    9. onCreate(): call EvDriveLog.start() and Precond.onSessionStart(this).
+   10. onDestroy(): call EvDriveLog.flush().
 
-The preconditioning hooks are not gated by persist.gpm.ev.off. Precond has
-no switch: the car's own battery-conditioning EV setting is its off control.
+  StartReceiver.smali (untouched by EP 3.x):
+   11. onReceive(Context, Intent): call EvDriveLog.start().
 
-and the always-on EV log (EvDriveLog, docs/LOGGING.md), same catch-all
-wrapping, so a logger failure can never break GPM or Android Auto:
-
- 10. StartReceiver.onReceive(): EvDriveLog.start() on entry. GPM's boot
-     entry point (BOOT_COMPLETED, USB attach, ...); start() is idempotent.
- 11. GalReceiverService.onCreate(): EvDriveLog.start() after super.onCreate()
-     (the service StartReceiver starts at boot; covers a process restart).
- 12. GalReceiverService.onDestroy(): EvDriveLog.flush() on entry (write the
-     buffered rows).
-
-EvDriveLog is not gated by persist.gpm.ev.off (no runtime switches; it only
-reads). GalReceiver.smali (which Leafia already patches) is not touched.
-
-Idempotent: re-running rebuilds the tree from scratch. Fails loudly if any
-anchor is not found exactly once.
+Idempotent: rebuilds build/gpm-smali and build/porter-pack from scratch and
+fails loudly if any anchor is not found exactly once.
 """
 
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC_TREE = ROOT / "private/car-current-leafia105/smali-gpm"
+REF_DIR = ROOT / "private/car-current-ep30/porter-ref"
+REF_ZIP = REF_DIR / "HKMC_GPM.zip"
+REF_RES = REF_DIR / "HKMC_GPM.res"
 NEW_SMALI = ROOT / "gpm-ev/build/smali"
 BUILD_TREE = ROOT / "build/gpm-smali"
+PACK_DIR = ROOT / "build/porter-pack"
+
 SENSOR_SOURCE = "com/google/android/projection/protocol/SensorSource.smali"
-NAVI_TBT = "com/google/android/projection/sink/navigation/GpmNaviTBTManager.smali"
+SESSION_LISTENER = "com/google/android/projection/service/GalConnectionSession$4.smali"
+SESSION = "com/google/android/projection/service/GalConnectionSession.smali"
 START_RECEIVER = "com/google/android/projection/service/StartReceiver.smali"
 GAL_SERVICE = "com/google/android/projection/service/GalReceiverService.smali"
+
 EVLOG = "Lcom/google/android/projection/protocol/EvDriveLog;"
 PRECOND = "Lcom/google/android/projection/protocol/Precond;"
-
 MARK = "EV patch"
 
 # --- Edit 1: replace the UNKNOWN fuel/connector arrays in init() -----------
-# The off switch: persist.gpm.ev.off=1 keeps the original UNKNOWN arrays and
-# skips sensor 23 entirely, no uninstall needed.
 INIT_ARRAYS_OLD = """\
     :cond_5
     move-object v0, p0
@@ -217,16 +207,10 @@ SENDRAW_METHOD = """\
 .method public shutdown()V
 """
 
+
 def guarded_call(label: str, invoke: str,
                  note: str = "automatic preconditioning hook") -> str:
-    """A static call wrapped in a catch-all that swallows the exception.
-
-    Precond's entry points catch everything themselves; this also covers a
-    class that fails to load or verify, so navigation keeps working. Same
-    shape d8 emits for `try { f(); } catch (Throwable t) {}`. The handler
-    clobbers v0: at every hook point below v0 is a scratch register that the
-    method writes before reading (it holds no live value there).
-    """
+    """A static call wrapped in a catch-all that swallows Throwable."""
     return f"""\
     # EV patch: {note}
     :try_start_{label}
@@ -244,14 +228,13 @@ def guarded_call(label: str, invoke: str,
 
 
 # --- Edit 5: stop Precond on GAL teardown too ------------------------------
-# Applied after edit 3, so the anchor is the line edit 3 added.
 SHUTDOWN_PRECOND_OLD = """\
     invoke-static {}, Lcom/google/android/projection/protocol/EvModelSender;->stop()V
 """
 SHUTDOWN_PRECOND_NEW = SHUTDOWN_PRECOND_OLD + "\n" + guarded_call(
     "precond_shutdown", f"invoke-static {{}}, {PRECOND}->stop()V")
 
-EDITS = [
+SENSOR_EDITS = [
     ("init() fuel/connector arrays", INIT_ARRAYS_OLD, INIT_ARRAYS_NEW),
     ("init() register sensor 23 + start", REGISTER_OLD, REGISTER_NEW),
     ("shutdown() stop sender", SHUTDOWN_OLD, SHUTDOWN_NEW),
@@ -259,54 +242,71 @@ EDITS = [
     ("shutdown() stop precond", SHUTDOWN_PRECOND_OLD, SHUTDOWN_PRECOND_NEW),
 ]
 
+# --- GalConnectionSession$4: zero-conflict preconditioning hooks -----------
+LISTENER_NEXT_TURN_OLD = """\
+.method public onNextTurn(Ljava/lang/String;II[BII)V
+    .registers 13
 
-# --- GpmNaviTBTManager: preconditioning hooks --------------------------------
-TBT_INIT_OLD = """\
-.method public constructor <init>(Landroid/content/Context;)V
-    .registers 4
-
-    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 """
-TBT_INIT_NEW = TBT_INIT_OLD + "\n" + guarded_call(
-    "precond_init",
-    f"invoke-static {{p1}}, {PRECOND}->onSessionStart(Landroid/content/Context;)V")
+LISTENER_NEXT_TURN_NEW = """\
+.method public onNextTurn(Ljava/lang/String;II[BII)V
+    .registers 13
 
-TBT_NAVDUMP_OLD = """\
+    const/16 v0, 0x21
+
+    if-ne p3, v0, :cond_not_navdump
+
+""" + guarded_call(
+    "precond_dump",
+    f"invoke-static {{p1}}, {PRECOND}->onNavDump(Ljava/lang/String;)V") + """
     const-string v0, "NAVDUMP"
 
     invoke-static {v0, p1}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
+
+    return-void
+
+    :cond_not_navdump
 """
-TBT_NAVDUMP_NEW = guarded_call(
-    "precond_dump",
-    f"invoke-static {{p1}}, {PRECOND}->onNavDump(Ljava/lang/String;)V") + "\n" + TBT_NAVDUMP_OLD
 
-TBT_STATUS_OLD = """\
-.method public onStatus(I)V
-    .registers 4
-
+LISTENER_STATUS_OLD = """\
+    :cond_c
+    iget-object v0, p0, Lcom/google/android/projection/service/GalConnectionSession$4;->this$0:Lcom/google/android/projection/service/GalConnectionSession;
 """
-TBT_STATUS_NEW = TBT_STATUS_OLD + guarded_call(
-    "precond_status", f"invoke-static {{p1}}, {PRECOND}->onNavStatus(I)V") + "\n"
-
-TBT_DESTROY_OLD = """\
-.method public destroy()V
-    .registers 3
-
+LISTENER_STATUS_NEW = """\
+    :cond_c
+""" + guarded_call(
+    "precond_status",
+    f"invoke-static {{p1}}, {PRECOND}->onNavStatus(I)V") + """
+    iget-object v0, p0, Lcom/google/android/projection/service/GalConnectionSession$4;->this$0:Lcom/google/android/projection/service/GalConnectionSession;
 """
-TBT_DESTROY_NEW = TBT_DESTROY_OLD + guarded_call(
-    "precond_stop", f"invoke-static {{}}, {PRECOND}->stop()V") + "\n"
 
-NAVI_EDITS = [
-    ("<init> precond session start", TBT_INIT_OLD, TBT_INIT_NEW),
-    ("onNextTurn NAVDUMP -> precond", TBT_NAVDUMP_OLD, TBT_NAVDUMP_NEW),
-    ("onStatus -> precond", TBT_STATUS_OLD, TBT_STATUS_NEW),
-    ("destroy -> precond stop", TBT_DESTROY_OLD, TBT_DESTROY_NEW),
+LISTENER_EDITS = [
+    ("onNextTurn NAVDUMP -> precond", LISTENER_NEXT_TURN_OLD, LISTENER_NEXT_TURN_NEW),
+    ("onStatus -> precond", LISTENER_STATUS_OLD, LISTENER_STATUS_NEW),
 ]
 
-# --- Always-on EV log -----------------------------------------------------------
-# v0 is unused at these points: onReceive (.registers 10, p0-p2 = v7-v9) and
-# onCreate (.registers 7) first write v0 later; onDestroy (.registers 3)
-# never reads v0 before writing it.
+# --- GalConnectionSession.clearSession(): AA session teardown --------------
+CLEAR_SESSION_OLD = """\
+.method private clearSession()V
+    .registers 5
+
+    const/4 v3, 0x0
+"""
+CLEAR_SESSION_NEW = """\
+.method private clearSession()V
+    .registers 5
+
+""" + guarded_call(
+    "precond_stop",
+    f"invoke-static {{}}, {PRECOND}->stop()V") + """
+    const/4 v3, 0x0
+"""
+
+SESSION_EDITS = [
+    ("clearSession -> precond stop", CLEAR_SESSION_OLD, CLEAR_SESSION_NEW),
+]
+
+# --- Always-on EV log + Precond session init -------------------------------
 RECV_OLD = """\
 .method public onReceive(Landroid/content/Context;Landroid/content/Intent;)V
     .registers 10
@@ -322,9 +322,13 @@ GAL_CREATE_OLD = """\
     invoke-super {p0}, Lcom/hkmc/app/HKMCService;->onCreate()V
 
 """
-GAL_CREATE_NEW = GAL_CREATE_OLD + guarded_call(
-    "evlog_create", f"invoke-static {{}}, {EVLOG}->start()V",
-    "always-on EV log") + "\n"
+GAL_CREATE_NEW = (
+    GAL_CREATE_OLD
+    + guarded_call("evlog_create", f"invoke-static {{}}, {EVLOG}->start()V", "always-on EV log")
+    + "\n"
+    + guarded_call("precond_init", f"invoke-static {{p0}}, {PRECOND}->onSessionStart(Landroid/content/Context;)V")
+    + "\n"
+)
 
 GAL_DESTROY_OLD = """\
 .method public final onDestroy()V
@@ -339,24 +343,31 @@ RECV_EDITS = [
     ("onReceive -> EvDriveLog.start", RECV_OLD, RECV_NEW),
 ]
 GAL_EDITS = [
-    ("onCreate -> EvDriveLog.start", GAL_CREATE_OLD, GAL_CREATE_NEW),
+    ("onCreate -> EvDriveLog.start + Precond.onSessionStart", GAL_CREATE_OLD, GAL_CREATE_NEW),
     ("onDestroy -> EvDriveLog.flush", GAL_DESTROY_OLD, GAL_DESTROY_NEW),
 ]
 
 FILE_EDITS = [
-    (SENSOR_SOURCE, EDITS),
-    (NAVI_TBT, NAVI_EDITS),
+    (SENSOR_SOURCE, SENSOR_EDITS),
+    (SESSION_LISTENER, LISTENER_EDITS),
+    (SESSION, SESSION_EDITS),
     (START_RECEIVER, RECV_EDITS),
     (GAL_SERVICE, GAL_EDITS),
 ]
 
 
 def main() -> int:
+    for req in (REF_ZIP, REF_RES):
+        if not req.is_file():
+            print(f"FATAL: missing {req}")
+            return 1
+
     if BUILD_TREE.exists():
         shutil.rmtree(BUILD_TREE)
-    shutil.copytree(SRC_TREE, BUILD_TREE)
+    BUILD_TREE.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(REF_ZIP, "r") as zf:
+        zf.extractall(BUILD_TREE)
 
-    # Install the compiled classes.
     installed = []
     for smali in sorted(NEW_SMALI.rglob("*.smali")):
         rel = smali.relative_to(NEW_SMALI)
@@ -366,6 +377,7 @@ def main() -> int:
         installed.append(str(rel))
     print(f"installed {len(installed)} new classes: {installed}")
 
+    patched_rels = []
     for rel, edits in FILE_EDITS:
         path = BUILD_TREE / rel
         text = path.read_text()
@@ -373,11 +385,26 @@ def main() -> int:
         for name, old, new in edits:
             count = text.count(old)
             if count != 1:
-                print(f"FATAL: anchor for '{name}' found {count} times (want 1)")
+                print(f"FATAL: anchor for '{name}' in {rel} found {count} times (want 1)")
                 return 1
             text = text.replace(old, new)
         path.write_text(text)
+        patched_rels.append(rel)
         print(f"patched {rel}: " + ", ".join(name for name, _, _ in edits))
+
+    # Build NEMESIS LivePatch porter pack (only ref + modified/added smali).
+    if PACK_DIR.exists():
+        shutil.rmtree(PACK_DIR)
+    (PACK_DIR / "ref").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REF_ZIP, PACK_DIR / "ref/HKMC_GPM.zip")
+    shutil.copy2(REF_RES, PACK_DIR / "ref/HKMC_GPM.res")
+    pack_patched = PACK_DIR / "patched/HKMC_GPM"
+    for rel in sorted(set(installed) | set(patched_rels)):
+        src = BUILD_TREE / rel
+        dst = pack_patched / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    print(f"wrote LivePatch dex pack to {PACK_DIR} ({len(installed)} added + {len(patched_rels)} modified classes)")
     return 0
 
 

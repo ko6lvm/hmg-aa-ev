@@ -39,3 +39,6 @@ venv/
 
 # Claude Code agent worktrees
 .claude/
+
+# Local agent instructions
+GEMINI.md

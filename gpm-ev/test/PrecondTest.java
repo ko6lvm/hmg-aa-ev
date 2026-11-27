@@ -100,8 +100,10 @@ public final class PrecondTest {
     static final class Rig {
         final FakeVehicle v = new FakeVehicle();
         final FakeJournal j = new FakeJournal();
+        final List<String> logs = new ArrayList<String>();
         final PrecondCore c = new PrecondCore(v, j, new PrecondCore.Logger() {
             public void log(String m) {
+                logs.add(m);
                 if (VERBOSE) System.out.println("    EvPrecond: " + m);
             }
         });
@@ -604,6 +606,23 @@ public final class PrecondTest {
         e.ticks(1);
         check("S update without destinations keeps the target",
                 e.v.drain().equals("65(30) 66(20)"));
+
+        // Runtime property overrides: precond_min_kw and precond_window_s
+        System.setProperty("persist.gpm.ev.precond_min_kw", "100");
+        Rig kw100 = new Rig();
+        kw100.route(new int[] {35000, 100000, -1}, "100 kW", 30000, 1200);
+        kw100.ticks(3);
+        check("precond_min_kw=100: 100 kW does not start", kw100.v.drain().isEmpty());
+        System.clearProperty("persist.gpm.ev.precond_min_kw");
+
+        System.setProperty("persist.gpm.ev.precond_window_s", "1800");
+        Rig win30 = new Rig();
+        win30.route(DC150, "C", 40000, 2000);
+        win30.ticks(3);
+        check("precond_window_s=1800: 2000 s does not start", win30.v.drain().isEmpty());
+        check("precond_window_s=1800: log reports 30 min window",
+                String.join("\n", win30.logs).contains("more than 30 min away"));
+        System.clearProperty("persist.gpm.ev.precond_window_s");
     }
 
     public static void main(String[] args) throws Exception {
